@@ -1,3 +1,12 @@
+# NOTE (kept intentionally, not deleted): this was an experiment with
+# server-side recognition using face_recognition/dlib + OpenCV, including
+# live webcam streaming via /video_feed. It is NOT used by the deployed
+# app - it opens the *server's* webcam, which doesn't exist on a cloud
+# host, so it can only ever run as a local-only demo. The production
+# path is: src/App.jsx (face-api.js, runs against the visitor's own
+# browser webcam) talking to api/main.py (FastAPI + SQLite, persistence
+# only). Kept here as a documented architecture decision, not dead code.
+
 import os
 import pickle
 import json

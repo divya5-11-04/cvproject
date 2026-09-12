@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import * as XLSX from 'xlsx'
 import './App.css'
+import {
+  apiRegisterStudent,
+  apiListStudents,
+  apiMarkAttendance,
+  apiAttendanceToday,
+  apiAttendanceMatrix,
+  apiExportGroupExcelUrl,
+  apiExportAll,
+} from './api'
 
-const STUDENTS_KEY = 'smartface_students_v3'
-const ATT_PREFIX = 'smartface_attendance_'
-const GROUP_ATT_PREFIX = 'smartface_group_attendance_'
 const FACE_THRESHOLD = 0.52
 const SCAN_INTERVAL_MS = 1500
 
@@ -18,34 +23,9 @@ const FACE_API_SOURCES = [
   'https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js',
 ]
 
-function readJSON(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key)
-    return raw ? JSON.parse(raw) : fallback
-  } catch {
-    return fallback
-  }
-}
-
-function writeJSON(key, value) {
-  localStorage.setItem(key, JSON.stringify(value))
-}
-
-function todayKey() {
-  return ATT_PREFIX + new Date().toISOString().slice(0, 10)
-}
-
 function safeGroupName(groupName) {
   const cleaned = (groupName || '').trim()
   return cleaned || 'Unassigned'
-}
-
-function groupStorageKey(groupName) {
-  return GROUP_ATT_PREFIX + encodeURIComponent(safeGroupName(groupName))
-}
-
-function groupFromStorageKey(key) {
-  return decodeURIComponent(key.replace(GROUP_ATT_PREFIX, ''))
 }
 
 function sleep(ms) {
@@ -64,12 +44,15 @@ function euclidean(a, b) {
 function formatTimestampLabel(ts) {
   const date = new Date(ts)
   if (Number.isNaN(date.getTime())) return String(ts)
-  return date.toLocaleString()
+  return date.toLocaleDateString()
 }
 
 function App() {
-  const [students, setStudents] = useState(() => readJSON(STUDENTS_KEY, []))
-  const [attendance, setAttendance] = useState(() => readJSON(todayKey(), []))
+  // Students and attendance now live in the database - these are just a
+  // client-side cache, refreshed from the API on load and after writes.
+  const [students, setStudents] = useState([])
+  const [attendance, setAttendance] = useState([])
+  const [dataStatus, setDataStatus] = useState('')
 
   const [studentName, setStudentName] = useState('')
   const [studentGroup, setStudentGroup] = useState('')
@@ -79,6 +62,7 @@ function App() {
 
   const [filterGroup, setFilterGroup] = useState('')
   const [selectedGroupView, setSelectedGroupView] = useState('')
+  const [selectedGroupSheet, setSelectedGroupSheet] = useState({ timestamps: [], rows: [] })
 
   const [modelsReady, setModelsReady] = useState(false)
   const [modelStatus, setModelStatus] = useState('Loading AI models...')
@@ -93,14 +77,13 @@ function App() {
 
   const videoRef = useRef(null)
   const overlayRef = useRef(null)
-  const datasetInputRef = useRef(null)
   const streamRef = useRef(null)
   const scannerTimerRef = useRef(null)
 
   const filteredAttendance = useMemo(() => {
     const g = filterGroup.trim().toLowerCase()
     if (!g) return attendance
-    return attendance.filter((r) => (r.Group || '').toLowerCase() === g)
+    return attendance.filter((r) => (r.group || '').toLowerCase() === g)
   }, [attendance, filterGroup])
 
   const knownGroups = useMemo(() => {
@@ -108,63 +91,30 @@ function App() {
     students.forEach((s) => {
       if (s.group) groups.add(s.group)
     })
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i)
-      if (key && key.startsWith(GROUP_ATT_PREFIX)) {
-        groups.add(groupFromStorageKey(key))
-      }
-    }
     return Array.from(groups).sort((a, b) => a.localeCompare(b))
-  }, [students, attendance])
-
-  function buildGroupSheetFromToday(groupName) {
-    const group = safeGroupName(groupName)
-    const inGroupAttendance = attendance.filter((r) => safeGroupName(r.Group).toLowerCase() === group.toLowerCase())
-    const presentSet = new Set(inGroupAttendance.map((r) => r.Name))
-
-    const nameSet = new Set()
-    students
-      .filter((s) => safeGroupName(s.group).toLowerCase() === group.toLowerCase())
-      .forEach((s) => nameSet.add(s.name))
-    inGroupAttendance.forEach((r) => nameSet.add(r.Name))
-
-    if (!nameSet.size) {
-      return { timestamps: [], rows: [] }
-    }
-
-    const ts = new Date().toISOString()
-    const rows = Array.from(nameSet)
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => ({ Name: name, [ts]: presentSet.has(name) ? 'p' : 'a' }))
-
-    return { timestamps: [ts], rows }
-  }
-
-  const selectedGroupSheet = useMemo(() => {
-    if (!selectedGroupView) return null
-    const key = groupStorageKey(selectedGroupView)
-    const stored = readJSON(key, { timestamps: [], rows: [] })
-    if ((stored.rows || []).length) return stored
-
-    // Auto-create first matrix view from today's attendance if no sheet exists yet.
-    const fallback = buildGroupSheetFromToday(selectedGroupView)
-    if ((fallback.rows || []).length) {
-      writeJSON(key, fallback)
-    }
-    return fallback
-  }, [selectedGroupView, attendance, students])
-
-  const uniquePresentToday = useMemo(() => {
-    return new Set(attendance.map((r) => `${r.Name}|${r.Group || ''}`)).size
-  }, [attendance])
-
-  useEffect(() => {
-    writeJSON(STUDENTS_KEY, students)
   }, [students])
 
+  // Load students + today's attendance from the backend on first render.
+  async function refreshFromServer() {
+    try {
+      const [studentList, attendanceList] = await Promise.all([
+        apiListStudents(),
+        apiAttendanceToday(),
+      ])
+      setStudents(studentList)
+      setAttendance(attendanceList)
+      setDataStatus('')
+    } catch (err) {
+      setDataStatus(
+        `Could not reach the backend at http://127.0.0.1:8000 - is it running? (${err.message})`,
+      )
+    }
+  }
+
   useEffect(() => {
-    writeJSON(todayKey(), attendance)
-  }, [attendance])
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- standard fetch-on-mount
+    refreshFromServer()
+  }, [])
 
   useEffect(() => {
     let mounted = true
@@ -190,6 +140,18 @@ function App() {
       stopCamera()
     }
   }, [])
+
+  // Fetch the present/absent matrix for whichever group is selected.
+  useEffect(() => {
+    if (!selectedGroupView) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- resetting on selection change
+      setSelectedGroupSheet({ timestamps: [], rows: [] })
+      return
+    }
+    apiAttendanceMatrix(selectedGroupView)
+      .then(setSelectedGroupSheet)
+      .catch((err) => setGroupStatus(`Could not load matrix: ${err.message}`))
+  }, [selectedGroupView, attendance])
 
   function getFaceApi() {
     if (!window.faceapi) {
@@ -291,271 +253,73 @@ function App() {
     canvas.style.height = `${videoRef.current.clientHeight}px`
   }
 
+  // Matching still happens entirely client-side against descriptors the
+  // backend handed back with the student list.
   function matchDescriptor(descriptor, groupFilter = '') {
     const normalizedGroup = groupFilter.trim().toLowerCase()
-    let best = { name: 'Unknown', group: '', distance: 999 }
+    let best = { id: null, name: 'Unknown', group: '', distance: 999 }
 
     students.forEach((student) => {
       if (normalizedGroup && (student.group || '').toLowerCase() !== normalizedGroup) return
       ;(student.descriptors || []).forEach((desc) => {
         const d = euclidean(descriptor, desc)
         if (d < best.distance) {
-          best = { name: student.name, group: student.group || '', distance: d }
+          best = { id: student.id, name: student.name, group: student.group || '', distance: d }
         }
       })
     })
 
     if (best.distance <= FACE_THRESHOLD) return best
-    return { name: 'Unknown', group: '', distance: best.distance }
+    return { id: null, name: 'Unknown', group: '', distance: best.distance }
   }
 
-  function markAttendance(name, group) {
-    setAttendance((prev) => {
-      const already = prev.some((r) => r.Name === name && (r.Group || '') === (group || ''))
-      if (already) return prev
-      return [
-        ...prev,
-        {
-          Name: name,
-          Group: group || '',
-          Time: new Date().toLocaleTimeString(),
-          Status: 'Present',
-        },
-      ]
-    })
-  }
-
-  function updateGroupMatrix(groupName, presentNames, timestampISO) {
-    const group = safeGroupName(groupName)
-    const key = groupStorageKey(group)
-    const snapshot = readJSON(key, { timestamps: [], rows: [] })
-    const ts = timestampISO || new Date().toISOString()
-
-    const allNames = new Set(snapshot.rows.map((r) => r.Name))
-    presentNames.forEach((name) => allNames.add(name))
-    students
-      .filter((s) => safeGroupName(s.group).toLowerCase() === group.toLowerCase())
-      .forEach((s) => allNames.add(s.name))
-
-    if (!snapshot.timestamps.includes(ts)) snapshot.timestamps.push(ts)
-    snapshot.timestamps.sort()
-
-    const rowMap = {}
-    snapshot.rows.forEach((r) => {
-      rowMap[r.Name] = { ...r }
-    })
-
-    Array.from(allNames)
-      .sort((a, b) => a.localeCompare(b))
-      .forEach((name) => {
-        if (!rowMap[name]) rowMap[name] = { Name: name }
-        rowMap[name][ts] = presentNames.includes(name) ? 'p' : 'a'
-      })
-
-    const next = {
-      timestamps: snapshot.timestamps,
-      rows: Object.values(rowMap),
-    }
-    writeJSON(key, next)
-    setAttendance((prev) => [...prev])
-  }
-
-  function exportGroupExcel(groupName) {
-    const group = safeGroupName(groupName)
-    const sheetData = readJSON(groupStorageKey(group), { timestamps: [], rows: [] })
-    if (!sheetData.rows.length) {
-      setGroupStatus('No attendance data for selected group.')
-      return
-    }
-
-    const header = ['names', ...sheetData.timestamps.map((ts) => formatTimestampLabel(ts))]
-    const body = sheetData.rows.map((row) => [
-      row.Name,
-      ...sheetData.timestamps.map((ts) => {
-        const value = row[ts]
-        if (value === 'Present' || value === 'p') return 'p'
-        return 'a'
-      }),
-    ])
-
-    const ws = XLSX.utils.aoa_to_sheet([header, ...body])
-    const wb = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(wb, ws, 'Attendance')
-    const fileSafe = group.replace(/[^A-Za-z0-9_-]+/g, '_')
-    XLSX.writeFile(wb, `Attendance_${fileSafe}.xlsx`)
-    setGroupStatus(`Excel downloaded for ${group}.`)
-  }
-
-  function exportDataset() {
-    const attendanceByDate = {}
-    const groupSheets = {}
-
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i)
-      if (!key) continue
-
-      if (key.startsWith(ATT_PREFIX)) {
-        attendanceByDate[key.replace(ATT_PREFIX, '')] = readJSON(key, [])
-      }
-
-      if (key.startsWith(GROUP_ATT_PREFIX)) {
-        const group = groupFromStorageKey(key)
-        groupSheets[group] = readJSON(key, { timestamps: [], rows: [] })
-      }
-    }
-
-    const payload = {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      students,
-      attendanceByDate,
-      groupSheets,
-    }
-
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `smartface_dataset_${new Date().toISOString().replace(/[:.]/g, '-')}.json`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-    setDatasetStatus('Dataset exported successfully.')
-  }
-
-  async function handleDatasetImportChange(event) {
-    const file = event.target.files?.[0]
-    if (!file) return
-
+  // Marks attendance via the API. The database itself rejects a duplicate
+  // for today, so this is safe to call repeatedly from the scan loop.
+  async function markAttendance(studentId, name, group) {
+    if (!studentId) return
     try {
-      const text = await file.text()
-      const parsed = JSON.parse(text)
-
-      if (!parsed || typeof parsed !== 'object') {
-        throw new Error('Invalid dataset format.')
+      const result = await apiMarkAttendance(studentId)
+      if (!result.alreadyMarked) {
+        setAttendance((prev) => [
+          ...prev,
+          {
+            id: result.record.id,
+            student_id: studentId,
+            name,
+            group: group || '',
+            date: result.record.date,
+            time: result.record.time,
+          },
+        ])
       }
-
-      const importedStudents = Array.isArray(parsed.students) ? parsed.students : []
-      const importedAttendanceByDate = parsed.attendanceByDate && typeof parsed.attendanceByDate === 'object'
-        ? parsed.attendanceByDate
-        : {}
-      const importedGroupSheets = parsed.groupSheets && typeof parsed.groupSheets === 'object'
-        ? parsed.groupSheets
-        : {}
-
-      const proceed = window.confirm('Import dataset into existing data? This will merge data and keep previous records.')
-      if (!proceed) return
-
-      // Merge students by (name, group) and merge descriptor arrays.
-      const existingStudents = readJSON(STUDENTS_KEY, [])
-      const studentMap = new Map()
-      const studentKey = (s) => `${(s.name || '').trim().toLowerCase()}|${(s.group || '').trim().toLowerCase()}`
-
-      existingStudents.forEach((s) => {
-        studentMap.set(studentKey(s), {
-          name: s.name || '',
-          group: s.group || '',
-          descriptors: Array.isArray(s.descriptors) ? s.descriptors.slice() : [],
-        })
-      })
-
-      importedStudents.forEach((s) => {
-        const key = studentKey(s)
-        const existing = studentMap.get(key)
-        const incomingDesc = Array.isArray(s.descriptors) ? s.descriptors : []
-        if (!existing) {
-          studentMap.set(key, {
-            name: s.name || '',
-            group: s.group || '',
-            descriptors: incomingDesc.slice(),
-          })
-        } else {
-          existing.descriptors = existing.descriptors.concat(incomingDesc)
-          studentMap.set(key, existing)
-        }
-      })
-
-      const mergedStudents = Array.from(studentMap.values())
-      writeJSON(STUDENTS_KEY, mergedStudents)
-
-      // Merge attendance by date and de-duplicate by Name+Group+Time.
-      const dateSet = new Set(Object.keys(importedAttendanceByDate))
-      for (let i = 0; i < localStorage.length; i += 1) {
-        const key = localStorage.key(i)
-        if (key && key.startsWith(ATT_PREFIX)) dateSet.add(key.replace(ATT_PREFIX, ''))
-      }
-
-      const mergedAttendanceByDate = {}
-      dateSet.forEach((date) => {
-        const existingRows = readJSON(ATT_PREFIX + date, [])
-        const incomingRows = Array.isArray(importedAttendanceByDate[date]) ? importedAttendanceByDate[date] : []
-        const rowMap = new Map()
-
-        existingRows.forEach((r) => {
-          const k = `${r.Name || ''}|${r.Group || ''}|${r.Time || ''}`
-          rowMap.set(k, r)
-        })
-        incomingRows.forEach((r) => {
-          const k = `${r.Name || ''}|${r.Group || ''}|${r.Time || ''}`
-          rowMap.set(k, r)
-        })
-
-        const mergedRows = Array.from(rowMap.values())
-        mergedAttendanceByDate[date] = mergedRows
-        writeJSON(ATT_PREFIX + date, mergedRows)
-      })
-
-      // Merge group sheets by group name, union timestamps, merge row cells.
-      const groupSet = new Set(Object.keys(importedGroupSheets))
-      for (let i = 0; i < localStorage.length; i += 1) {
-        const key = localStorage.key(i)
-        if (key && key.startsWith(GROUP_ATT_PREFIX)) groupSet.add(groupFromStorageKey(key))
-      }
-
-      groupSet.forEach((groupName) => {
-        const existingSheet = readJSON(groupStorageKey(groupName), { timestamps: [], rows: [] })
-        const incomingSheet = importedGroupSheets[groupName] && typeof importedGroupSheets[groupName] === 'object'
-          ? importedGroupSheets[groupName]
-          : { timestamps: [], rows: [] }
-
-        const timestamps = Array.from(
-          new Set([...(existingSheet.timestamps || []), ...(incomingSheet.timestamps || [])]),
-        ).sort()
-
-        const rowMap = new Map()
-        ;(existingSheet.rows || []).forEach((row) => {
-          rowMap.set(row.Name, { ...row })
-        })
-        ;(incomingSheet.rows || []).forEach((row) => {
-          const prev = rowMap.get(row.Name) || { Name: row.Name }
-          rowMap.set(row.Name, { ...prev, ...row })
-        })
-
-        const mergedRows = Array.from(rowMap.values())
-          .map((row) => {
-            const out = { Name: row.Name }
-            timestamps.forEach((ts) => {
-              const val = row[ts]
-              out[ts] = val === 'p' || val === 'Present' ? 'p' : 'a'
-            })
-            return out
-          })
-          .sort((a, b) => (a.Name || '').localeCompare(b.Name || ''))
-
-        writeJSON(groupStorageKey(groupName), { timestamps, rows: mergedRows })
-      })
-
-      setStudents(mergedStudents)
-      const todayDate = new Date().toISOString().slice(0, 10)
-      setAttendance(Array.isArray(mergedAttendanceByDate[todayDate]) ? mergedAttendanceByDate[todayDate] : [])
-      setSelectedGroupView('')
-      setProcessedPreview('')
-      setDatasetStatus('Dataset imported and merged successfully.')
     } catch (err) {
-      setDatasetStatus(`Dataset import failed: ${err.message}`)
-    } finally {
-      event.target.value = ''
+      setCameraStatus(`Could not save attendance: ${err.message}`)
+    }
+  }
+
+  async function exportGroupExcel(groupName) {
+    const group = safeGroupName(groupName)
+    // Backend generates the workbook on demand from the database, so the
+    // download is always the current source of truth, not a stale copy.
+    window.open(apiExportGroupExcelUrl(group), '_blank')
+    setGroupStatus(`Requested Excel download for ${group}.`)
+  }
+
+  async function exportDataset() {
+    try {
+      const dump = await apiExportAll()
+      const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `smartface_dataset_${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      setDatasetStatus('Dataset exported successfully.')
+    } catch (err) {
+      setDatasetStatus(`Export failed: ${err.message}`)
     }
   }
 
@@ -581,22 +345,16 @@ function App() {
     return Array.from(detection.descriptor)
   }
 
-  function addStudentSamples(name, group, descriptors) {
+  // Registers with the backend and merges the returned student (with its
+  // full descriptor list) into local state.
+  async function addStudentSamples(name, group, descriptors) {
     const finalName = name.trim()
     const finalGroup = group.trim()
+    const savedStudent = await apiRegisterStudent(finalName, finalGroup, descriptors)
+
     setStudents((prev) => {
-      const existing = prev.find(
-        (s) => s.name.toLowerCase() === finalName.toLowerCase() && (s.group || '').toLowerCase() === finalGroup.toLowerCase(),
-      )
-
-      if (existing) {
-        return prev.map((s) => {
-          if (s !== existing) return s
-          return { ...s, descriptors: [...(s.descriptors || []), ...descriptors] }
-        })
-      }
-
-      return [...prev, { name: finalName, group: finalGroup, descriptors: descriptors.slice() }]
+      const withoutOld = prev.filter((s) => s.id !== savedStudent.id)
+      return [...withoutOld, savedStudent]
     })
   }
 
@@ -614,9 +372,7 @@ function App() {
       return
     }
 
-    // If no uploaded photo, use the camera capture flow (Capture 8 samples)
     if (!studentPhoto) {
-      // captureEightSamples will handle camera start, descriptor capture and registration
       await captureEightSamples()
       return
     }
@@ -634,7 +390,7 @@ function App() {
         return
       }
 
-      addStudentSamples(name, studentGroup, [descriptor])
+      await addStudentSamples(name, studentGroup, [descriptor])
       setRegisterStatus(`Registered ${name} successfully.`)
       setStudentPhoto(null)
     } catch (err) {
@@ -677,7 +433,7 @@ function App() {
         return
       }
 
-      addStudentSamples(name, studentGroup, samples)
+      await addStudentSamples(name, studentGroup, samples)
       setRegisterStatus(`Registered ${name} with ${samples.length} camera samples.`)
     } catch (err) {
       setRegisterStatus(`Capture failed: ${err.message}`)
@@ -706,7 +462,7 @@ function App() {
       const box = det.detection.box
 
       if (known) {
-        markAttendance(match.name, match.group)
+        markAttendance(match.id, match.name, match.group)
         recognizedNow.push(match.name)
       }
 
@@ -779,13 +535,14 @@ function App() {
       const recognized = []
       let unknown = 0
 
-      detections.forEach((det) => {
+      for (const det of detections) {
         const match = matchDescriptor(Array.from(det.descriptor), group)
         const known = match.name !== 'Unknown'
         const box = det.detection.box
 
         if (known) {
-          markAttendance(match.name, match.group)
+          // eslint-disable-next-line no-await-in-loop
+          await markAttendance(match.id, match.name, match.group)
           recognized.push(match.name)
         } else {
           unknown += 1
@@ -799,10 +556,9 @@ function App() {
         ctx.fillStyle = '#ffffff'
         ctx.font = '14px Poppins, sans-serif'
         ctx.fillText(known ? match.name : 'Unknown', box.x + 5, box.y + box.height - 6)
-      })
+      }
 
       const presentUnique = [...new Set(recognized)]
-      updateGroupMatrix(group, presentUnique, new Date().toISOString())
       setSelectedGroupView(group)
 
       setProcessedPreview(canvas.toDataURL('image/jpeg', 0.9))
@@ -827,18 +583,10 @@ function App() {
           <button type="button" className="topbar-btn" onClick={exportDataset}>
             Export Dataset
           </button>
-          <button type="button" className="topbar-btn" onClick={() => datasetInputRef.current?.click()}>
-            Import Dataset
-          </button>
-          <input
-            ref={datasetInputRef}
-            type="file"
-            accept="application/json"
-            className="hidden-file"
-            onChange={handleDatasetImportChange}
-          />
         </div>
       </header>
+
+      {dataStatus && <p className="status-line" style={{ padding: '0 24px' }}>{dataStatus}</p>}
 
       <main className="layout">
         <section className="column-left">
@@ -911,15 +659,12 @@ function App() {
           <article className="card card-dataset">
             <h2>Dataset Backup</h2>
             <p className="status-line">
-              Export or import full local data: students, attendance history, and group sheets.
+              Export a full JSON snapshot of students and attendance history from the database.
             </p>
             {datasetStatus && <p className="status-line">{datasetStatus}</p>}
             <div className="button-row">
               <button type="button" className="btn btn-accent" onClick={exportDataset}>
                 Export Dataset
-              </button>
-              <button type="button" className="btn btn-primary" onClick={() => datasetInputRef.current?.click()}>
-                Import Dataset
               </button>
             </div>
           </article>
@@ -978,11 +723,11 @@ function App() {
                       </td>
                     </tr>
                   )}
-                  {filteredAttendance.map((row, idx) => (
-                    <tr key={`${row.Name}-${row.Time}-${idx}`}>
-                      <td>{row.Name}</td>
-                      <td>{row.Group || '-'}</td>
-                      <td>{row.Time}</td>
+                  {filteredAttendance.map((row) => (
+                    <tr key={row.id}>
+                      <td>{row.name}</td>
+                      <td>{row.group || '-'}</td>
+                      <td>{row.time}</td>
                       <td>
                         <span className="chip">Present</span>
                       </td>
