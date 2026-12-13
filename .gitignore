@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Python / local data (never commit databases: they contain face descriptors)
+__pycache__/
+*.pyc
+*.db
+.venv/
