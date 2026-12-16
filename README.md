@@ -2,6 +2,10 @@
 
 A face-recognition attendance app: React frontend + FastAPI/SQLite backend.
 
+![How it works: in-browser face recognition, FastAPI, SQLite, Excel export](docs/media/how-it-works.gif)
+
+*Animated overview of the system's flow (an illustration, not a screen recording).*
+
 ## Architecture
 
 ```
